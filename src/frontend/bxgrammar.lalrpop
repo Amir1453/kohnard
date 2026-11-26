@@ -141,6 +141,16 @@ Type: Ty = {
   "&" <ty:Type> => Ty::intern(TyKind::Ref(ty)),
   "&" "MUT" <ty:Type> => Ty::intern(TyKind::MutRef(ty)),
 
+  "&&" <ty:Type> => {
+    let inner = Ty::intern(TyKind::Ref(ty));
+    Ty::intern(TyKind::Ref(inner))
+  },
+
+  "&&" "MUT" <ty:Type> => {
+    let inner = Ty::intern(TyKind::MutRef(ty));
+    Ty::intern(TyKind::Ref(inner))
+  },
+
   "*" <ty:Type> => Ty::intern(TyKind::Ptr(ty)),
   "*" "MUT" <ty:Type> => Ty::intern(TyKind::MutPtr(ty)),
 }

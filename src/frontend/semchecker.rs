@@ -75,6 +75,17 @@ impl SemChecker {
             }
 
             StatementKind::Assignment { target, value } => {
+                if !matches!(
+                    target.kind,
+                    ExpressionKind::Variable(_)
+                        | ExpressionKind::UnaryOperation {
+                            operator: UnOp::Deref,
+                            ..
+                        }
+                ) {
+                    self.collect_error(SyntaxErrorType::Generic, None);
+                }
+
                 self.check_expression(target);
                 self.check_expression(value);
             }
@@ -223,5 +234,6 @@ pub enum SyntaxErrorType {
     NonConstantExpression,
     #[error("Jump outside of loop")]
     JumpOutsideLoop,
-    // NotYetImplemented,
+    #[error("This is a generic error message")]
+    Generic,
 }
