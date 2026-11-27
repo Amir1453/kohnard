@@ -86,6 +86,21 @@ impl SemChecker {
                     self.collect_error(SyntaxErrorType::Generic, None);
                 }
 
+                if let ExpressionKind::Variable(name) = target.kind
+                    && self
+                        .scopes
+                        .iter()
+                        .next()
+                        .is_some_and(|scope| scope.contains(&name))
+                    && !self
+                        .scopes
+                        .iter()
+                        .skip(1)
+                        .any(|scope| scope.contains(&name))
+                {
+                    self.collect_error(SyntaxErrorType::AssignmentToConst, Some(target.span));
+                }
+
                 self.check_expression(target);
                 self.check_expression(value);
             }
@@ -226,6 +241,8 @@ impl SemChecker {
 
 #[derive(thiserror::Error, Clone, Debug, PartialEq)]
 pub enum SyntaxErrorType {
+    #[error("Cannot assign to a constant")]
+    AssignmentToConst,
     #[error("Duplicate variable")]
     DuplicateVariable,
     #[error("Missing variable")]

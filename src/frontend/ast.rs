@@ -130,6 +130,7 @@ impl Expression {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[allow(clippy::upper_case_acronyms)]
 pub enum BinOp {
     Plus,
     Minus,

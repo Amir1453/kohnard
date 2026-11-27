@@ -1,140 +1,126 @@
 use std::collections::HashMap;
 
 use thin_vec::ThinVec;
+use typed_index_collections::TiVec as IndexVec;
 
 use crate::Symbol;
-use crate::frontend::ast::*;
-use crate::ir::tac::ProcDecl as TACProcDecl;
-use crate::ir::tac::*;
+use crate::frontend::ast::{self, *};
+use crate::ir::BasicBlocks;
+use crate::ir::kirie::{self, *};
 use crate::structs::Stack;
 use crate::types::Ty;
 
 pub struct MM {
-    cutac: CUTAC,
+    kirie: Kirie,
     proc_instructions: InstBlock,
 
-    vars: Stack<HashMap<Symbol, TACTemp>>,
-    loop_stack: Stack<(Label, Label)>,
+    vars: Stack<HashMap<Symbol, Place>>,
+    constants: HashMap<Symbol, i64>,
+    scope_locals: Stack<Vec<LocalId>>,
+    loop_stack: Stack<(Label, Label, usize)>,
 
-    temp_counter: u32,
+    locals: IndexVec<LocalId, LocalDecl>,
     label_counter: u32,
 }
 
 impl MM {
-    fn new() -> Self {
+    fn new(constants: HashMap<Symbol, i64>) -> Self {
         Self {
-            cutac: CUTAC::new(),
+            kirie: Kirie::new(),
             proc_instructions: InstBlock::new(),
             vars: Stack::new_with(HashMap::new()),
+            constants,
+            scope_locals: Stack::new(),
             loop_stack: Stack::default(),
-            temp_counter: 0,
+            locals: IndexVec::new(),
             label_counter: 0,
         }
     }
 
-    pub fn munch(program: Program) -> CUTAC {
-        let mm = MM::new();
+    pub fn munch(program: Program, constants: HashMap<Symbol, i64>) -> Kirie {
+        let mm = MM::new(constants);
         mm.munch_program(program)
     }
 
-    fn munch_program(mut self, program: Program) -> CUTAC {
-        use TACInst::*;
+    fn munch_program(mut self, program: Program) -> Kirie {
+        use Inst::*;
 
         for decl in program.0 {
             match decl {
-                Declaration::Variable(var) => {
-                    self.munch_global_variable(*var);
+                ast::Declaration::Variable(var) => {
+                    self.munch_const(*var);
                 }
 
-                Declaration::Proc(proc) => {
+                ast::Declaration::Proc(proc) => {
                     let crate::frontend::ast::ProcDecl {
                         proc_name,
                         proc_args,
                         return_type,
                         block,
-                        ..
+                        span,
                     } = *proc;
+                    let ret_temp = self.fresh_local(return_type.unwrap_or(Ty::VOID), None);
                     self.vars.push(HashMap::new());
 
-                    let arguments: Option<ThinVec<Symbol>> =
-                        proc_args.map(|args| args.into_iter().map(|(name, _ty)| name).collect());
-
-                    arguments.iter().flat_map(|v| v.iter()).for_each(|name| {
-                        self.current_vars_insert(*name, TACTemp::NamedTemp(*name))
-                    });
+                    let arg_count = proc_args.as_ref().map_or(0, |args| args.len() as u32);
+                    for (name, ty) in proc_args.into_iter().flatten() {
+                        let local = self.fresh_local(ty, Some(name));
+                        self.current_vars_insert(name, Place::Local(local));
+                    }
 
                     self.munch_block(*block);
                     let mut instructions = std::mem::take(&mut self.proc_instructions);
 
                     let ret_label = self.fresh_label();
 
-                    if return_type.is_some() {
-                        let ret_temp = self.fresh_temp();
-                        let mut copy_inst: Vec<(usize, TACInst)> =
-                            Vec::with_capacity(instructions.len() / 4);
-
-                        for (i, inst) in instructions.iter().enumerate() {
-                            if let Return(Some(tmp)) = inst {
-                                let copy = Copi {
-                                    destination: ret_temp,
-                                    source: *tmp,
-                                };
-                                copy_inst.push((i, copy));
-                            }
+                    for inst in instructions.iter_mut() {
+                        if matches!(inst, Return(_)) {
+                            *inst = UnconditionalJump(ret_label);
                         }
-
-                        copy_inst.into_iter().rev().for_each(|(pos, inst)| {
-                            instructions.insert(pos, inst);
-                            instructions[pos + 1] = UnconditionalJump(ret_label);
-                        });
-
-                        instructions.push(LabelDecl(ret_label));
-                        instructions.push(Return(Some(ret_temp)));
-                    } else {
-                        for inst in instructions.iter_mut() {
-                            if let Return(None) = inst {
-                                *inst = UnconditionalJump(ret_label)
-                            }
-                        }
-
-                        instructions.push(LabelDecl(ret_label));
-                        instructions.push(Return(None));
                     }
 
-                    let proc_decl = TACProcDecl::new(proc_name, arguments, instructions);
-                    self.cutac.push(TACDeclaration::ProcDecl(proc_decl));
+                    instructions.push(LabelDecl(ret_label));
+                    instructions.push(Return(return_type.map(|_| ret_temp)));
+                    let instructions = BasicBlocks::from_instrs(instructions);
+
+                    let locals = std::mem::take(&mut self.locals);
+                    let fn_decl = kirie::FnDecl::new(proc_name, arg_count, locals, instructions);
+                    self.kirie.push(kirie::Declaration {
+                        kind: DeclKind::Fn(fn_decl),
+                        span,
+                    });
 
                     self.vars.pop();
                 }
             }
         }
-        self.cutac
+        self.kirie
     }
 
-    fn munch_global_variable(&mut self, var: Variable) {
-        for (name, value_expr) in var.names.into_iter().zip(var.values) {
-            let value = match value_expr.kind {
-                ExpressionKind::Number(num) => num,
-                ExpressionKind::Bool(boo) => boo.into(),
-                _ => -42,
-            };
-            let global = GlobalVarDecl::new(name, value);
-            self.cutac.push(TACDeclaration::GlobalVarDecl(global));
-
-            self.current_vars_insert(name, TACTemp::GlobalVar(name));
+    fn munch_const(&mut self, var: Variable) {
+        for name in var.names {
+            let value = self.constants[&name];
+            self.kirie.push(kirie::Declaration {
+                kind: DeclKind::Const(ConstDecl::new(name, value)),
+                span: var.span,
+            });
         }
     }
 
     fn munch_block(&mut self, block: Block) {
         self.vars.push(HashMap::new());
+        let depth = self.scope_locals.iter().len();
+        self.scope_locals.push(Vec::new());
         for stmt in block.statements {
             self.munch_statement(stmt);
         }
+        self.storage_dead(depth);
+        self.scope_locals.pop();
         self.vars.pop();
     }
 
     fn munch_statement(&mut self, stmt: Statement) {
-        use TACInst::*;
+        use Inst::*;
 
         match stmt.kind {
             StatementKind::Variable(variable) => {
@@ -142,13 +128,11 @@ impl MM {
             }
 
             StatementKind::Assignment { target, value } => {
-                let ExpressionKind::Variable(name) = target.kind else {
-                    unreachable!("only variable assignment targets are currently supported");
-                };
-                let temp = self.munch_expression(*value);
-                self.emit(Copi {
-                    destination: self.current_var_get(&name),
-                    source: temp,
+                let destination = self.munch_place(*target);
+                let source = self.munch_expression(*value);
+                self.emit(Store {
+                    destination,
+                    source,
                 });
             }
 
@@ -163,9 +147,18 @@ impl MM {
             StatementKind::Return(expression) => match expression {
                 Some(exp) => {
                     let temp = self.munch_expression(*exp);
-                    self.emit(Return(Some(temp)));
+                    let ret_temp = LocalId::RET;
+                    self.emit(Copi {
+                        destination: ret_temp,
+                        source: temp,
+                    });
+                    self.storage_dead(0);
+                    self.emit(Return(Some(ret_temp)));
                 }
-                None => self.emit(Return(None)),
+                None => {
+                    self.storage_dead(0);
+                    self.emit(Return(None));
+                }
             },
 
             StatementKind::If {
@@ -195,7 +188,8 @@ impl MM {
                 let blabel = self.fresh_label();
                 let olabel = self.fresh_label();
 
-                self.loop_stack.push((clabel, olabel));
+                self.loop_stack
+                    .push((clabel, olabel, self.scope_locals.iter().len()));
 
                 self.emit_label(clabel);
                 self.munch_boolean_expression(*condition, blabel, olabel);
@@ -212,13 +206,15 @@ impl MM {
 
             StatementKind::Jump(state) => match state {
                 JumpState::Break => {
-                    if let Some((_, brk)) = self.loop_stack.top().copied() {
+                    if let Some((_, brk, depth)) = self.loop_stack.top().copied() {
+                        self.storage_dead(depth);
                         self.emit(UnconditionalJump(brk))
                     }
                 }
 
                 JumpState::Continue => {
-                    if let Some((cont, _)) = self.loop_stack.top().copied() {
+                    if let Some((cont, _, depth)) = self.loop_stack.top().copied() {
+                        self.storage_dead(depth);
                         self.emit(UnconditionalJump(cont))
                     }
                 }
@@ -227,25 +223,56 @@ impl MM {
     }
 
     fn munch_variable(&mut self, var: Variable) {
-        use TACInst::Copi;
+        use Inst::Store;
 
         for (name, value_expr) in var.names.into_iter().zip(var.values) {
-            let fresh = self.fresh_temp();
-            self.current_vars_insert(name, fresh);
-
-            let temp = self.munch_expression(*value_expr);
-            self.emit(Copi {
-                destination: fresh,
-                source: temp,
+            let local = self.fresh_local(var.ty, Some(name));
+            self.storage_live(local);
+            let place = Place::Local(local);
+            let source = self.munch_expression(*value_expr);
+            self.emit(Store {
+                destination: place,
+                source,
             });
+            self.current_vars_insert(name, place);
         }
     }
 
-    fn munch_expression(&mut self, expr: Expression) -> TACTemp {
-        use TACInst::*;
+    /// Return the storage denoted by an expression, without loading its value.
+    fn munch_place(&mut self, expr: Expression) -> Place {
+        let ty = expr.get_type();
+        if let ExpressionKind::Variable(name) = &expr.kind
+            && let Some(place) = self.current_var_get(name)
+        {
+            return place;
+        }
+        match expr.kind {
+            ExpressionKind::UnaryOperation {
+                operator: ast::UnOp::Deref,
+                value,
+            } => Place::Deref(self.munch_expression(*value)),
+            kind => {
+                // A borrowed rvalue needs its own addressable storage.
+                let source = self.munch_expression(Expression { kind, ..expr });
+                let local = self.fresh_local(ty, None);
+                self.storage_live(local);
+                let destination = Place::Local(local);
+                self.emit(Inst::Store {
+                    destination,
+                    source,
+                });
+                destination
+            }
+        }
+    }
 
-        if expr.get_type() == Ty::BOOL {
-            let temp = self.fresh_temp();
+    fn munch_expression(&mut self, expr: Expression) -> LocalId {
+        use Inst::*;
+
+        let ty = expr.get_type();
+
+        if ty == Ty::BOOL {
+            let temp = self.fresh_local(ty, None);
             let tlabel = self.fresh_label();
             let flabel = self.fresh_label();
 
@@ -266,10 +293,10 @@ impl MM {
             temp
         } else {
             match expr.kind {
-                ExpressionKind::Variable(name, ..) => self.current_var_get(&name),
+                ExpressionKind::Variable(name, ..) => self.munch_variable_value(name, ty),
 
                 ExpressionKind::Number(num) => {
-                    let temp = self.fresh_temp();
+                    let temp = self.fresh_local(ty, None);
                     self.emit(Const {
                         destination: temp,
                         constant: num,
@@ -277,12 +304,8 @@ impl MM {
                     temp
                 }
 
-                ExpressionKind::BinaryOperation {
-                    lhs,
-                    operator,
-                    rhs,
-                } => {
-                    let temp = self.fresh_temp();
+                ExpressionKind::BinaryOperation { lhs, operator, rhs } => {
+                    let temp = self.fresh_local(ty, None);
                     let ltmp = self.munch_expression(*lhs);
                     let rtmp = self.munch_expression(*rhs);
 
@@ -296,19 +319,39 @@ impl MM {
                     temp
                 }
 
-                ExpressionKind::UnaryOperation {
-                    operator,
-                    value,
-                } => {
-                    let temp = self.fresh_temp();
-                    let utmp = self.munch_expression(*value);
-
-                    self.emit(UnaryOperation {
-                        opcode: operator.into(),
-                        operand: utmp,
-                        result: temp,
-                    });
-
+                ExpressionKind::UnaryOperation { operator, value } => {
+                    let temp = self.fresh_local(ty, None);
+                    match operator {
+                        ast::UnOp::Ref | ast::UnOp::MutRef => {
+                            let source = self.munch_place(*value);
+                            self.emit(if operator == ast::UnOp::Ref {
+                                Borrow {
+                                    destination: temp,
+                                    source,
+                                }
+                            } else {
+                                BorrowMut {
+                                    destination: temp,
+                                    source,
+                                }
+                            });
+                        }
+                        ast::UnOp::Deref => {
+                            let pointer = self.munch_expression(*value);
+                            self.emit(Load {
+                                destination: temp,
+                                source: Place::Deref(pointer),
+                            });
+                        }
+                        _ => {
+                            let utmp = self.munch_expression(*value);
+                            self.emit(UnaryOperation {
+                                opcode: operator.into(),
+                                operand: utmp,
+                                result: temp,
+                            });
+                        }
+                    }
                     temp
                 }
 
@@ -319,29 +362,26 @@ impl MM {
                 } => {
                     let arg_count = proc_args.as_ref().map(|v| v.len()).unwrap_or(0);
 
-                    let mut iexp = proc_args.into_iter().flatten().enumerate();
-                    let mut first_exp_type = Ty::ERROR;
+                    let first_exp_type = proc_args
+                        .as_ref()
+                        .and_then(|args| args.first())
+                        .map(|arg| arg.get_type())
+                        .unwrap_or(Ty::ERROR);
 
-                    if let Some((i, expr)) = iexp.next() {
-                        let exp = *expr;
-                        first_exp_type = exp.get_type();
-
-                        let temp = self.munch_expression(exp);
+                    // Finish nested calls before emitting this call's parameters.
+                    let args: ThinVec<_> = proc_args
+                        .into_iter()
+                        .flatten()
+                        .map(|arg| self.munch_expression(*arg))
+                        .collect();
+                    for (i, temp) in args.into_iter().enumerate() {
                         self.emit(Parameter {
                             nth_param: i + 1,
                             source_temp: temp,
                         });
                     }
 
-                    for (i, exp) in iexp {
-                        let temp = self.munch_expression(*exp);
-                        self.emit(Parameter {
-                            nth_param: i + 1,
-                            source_temp: temp,
-                        });
-                    }
-
-                    let result = self.fresh_temp();
+                    let result = self.fresh_local(ty, None);
                     if proc_name.as_str() == "print" {
                         match first_exp_type {
                             Ty::INT => {
@@ -377,12 +417,12 @@ impl MM {
     }
 
     fn munch_boolean_expression(&mut self, expr: Expression, tlabel: Label, flabel: Label) {
-        use TACInst::*;
-        use TACJumpOpcode::*;
+        use Inst::*;
+        use JumpOpcode::*;
 
         match expr.kind {
             ExpressionKind::Variable(name, ..) => {
-                let temp = self.current_var_get(&name);
+                let temp = self.munch_variable_value(name, Ty::BOOL);
 
                 self.emit(ConditionalJump {
                     opcode: JZ,
@@ -401,14 +441,14 @@ impl MM {
             ExpressionKind::BinaryOperation {
                 lhs, operator, rhs, ..
             } => {
-                use BinOp::*;
-                use TACBinaryOpcode::SUB;
+                use ast::BinOp::*;
+                use kirie::BinOp::SUB;
 
                 match operator {
                     Equal | NEqual | L | LTE | G | GTE => {
                         let ltmp = self.munch_expression(*lhs);
                         let rtmp = self.munch_expression(*rhs);
-                        let temp = self.fresh_temp();
+                        let temp = self.fresh_local(Ty::INT, None);
 
                         self.emit(BinaryOperation {
                             opcode: SUB,
@@ -447,9 +487,22 @@ impl MM {
             ExpressionKind::UnaryOperation {
                 operator, value, ..
             } => {
-                use UnOp::*;
+                use ast::UnOp::*;
                 if let LNot = &operator {
                     self.munch_boolean_expression(*value, flabel, tlabel);
+                } else if let Deref = &operator {
+                    let pointer = self.munch_expression(*value);
+                    let temp = self.fresh_local(Ty::BOOL, None);
+                    self.emit(Load {
+                        destination: temp,
+                        source: Place::Deref(pointer),
+                    });
+                    self.emit(ConditionalJump {
+                        opcode: JZ,
+                        condition: temp,
+                        destination: flabel,
+                    });
+                    self.emit(UnconditionalJump(tlabel));
                 }
             }
 
@@ -460,15 +513,19 @@ impl MM {
             } => {
                 let arg_count = proc_args.as_ref().map(|v| v.len()).unwrap_or(0);
 
-                for (i, exp) in proc_args.into_iter().flatten().enumerate() {
-                    let temp = self.munch_expression(*exp);
+                let args: ThinVec<_> = proc_args
+                    .into_iter()
+                    .flatten()
+                    .map(|arg| self.munch_expression(*arg))
+                    .collect();
+                for (i, temp) in args.into_iter().enumerate() {
                     self.emit(Parameter {
                         nth_param: i + 1,
                         source_temp: temp,
                     });
                 }
 
-                let result = self.fresh_temp();
+                let result = self.fresh_local(Ty::BOOL, None);
                 self.emit(ProcCall {
                     proc_name,
                     arg_count,
@@ -487,10 +544,28 @@ impl MM {
         }
     }
 
-    fn fresh_temp(&mut self) -> TACTemp {
-        let tmp = TACTemp::Temp(self.temp_counter);
-        self.temp_counter += 1;
-        tmp
+    fn fresh_local(&mut self, ty: Ty, name: Option<Symbol>) -> LocalId {
+        let local = LocalId::from(self.locals.len());
+        self.locals.push(LocalDecl { ty, name });
+        local
+    }
+
+    fn storage_live(&mut self, local: LocalId) {
+        self.scope_locals.top_mut().unwrap().push(local);
+        self.emit(Inst::StorageLive(local));
+    }
+
+    fn storage_dead(&mut self, depth: usize) {
+        let locals: Vec<_> = self
+            .scope_locals
+            .iter()
+            .skip(depth)
+            .rev()
+            .flat_map(|scope| scope.iter().rev().copied())
+            .collect();
+        for local in locals {
+            self.emit(Inst::StorageDead(local));
+        }
     }
 
     fn fresh_label(&mut self) -> Label {
@@ -499,29 +574,44 @@ impl MM {
         lbl
     }
 
-    fn emit(&mut self, inst: TACInst) {
+    fn emit(&mut self, inst: Inst) {
         self.proc_instructions.push(inst);
     }
 
     fn emit_label(&mut self, label: Label) {
-        self.proc_instructions.push(TACInst::LabelDecl(label));
+        self.proc_instructions.push(Inst::LabelDecl(label));
     }
 
     // Stack helpers
 
-    pub fn current_vars_insert(&mut self, name: Symbol, temp: TACTemp) {
+    pub fn current_vars_insert(&mut self, name: Symbol, place: Place) {
         if let Some(current) = self.vars.top_mut() {
-            current.insert(name, temp);
+            current.insert(name, place);
         }
     }
 
-    pub fn current_var_get(&self, name: &Symbol) -> TACTemp {
+    fn munch_variable_value(&mut self, name: Symbol, ty: Ty) -> LocalId {
+        let destination = self.fresh_local(ty, None);
+        let inst = match self.current_var_get(&name) {
+            Some(source) => Inst::Load {
+                destination,
+                source,
+            },
+            None => Inst::Const {
+                destination,
+                constant: self.constants[&name],
+            },
+        };
+        self.emit(inst);
+        destination
+    }
+
+    pub fn current_var_get(&self, name: &Symbol) -> Option<Place> {
         for scope in self.vars.iter().rev() {
             if let Some(t) = scope.get(name) {
-                return *t;
+                return Some(*t);
             }
         }
-        TACTemp::GlobalVar(*name)
-        // panic!("undefined variable {:?}", name);
+        None
     }
 }

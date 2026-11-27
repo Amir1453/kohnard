@@ -1,5 +1,6 @@
+pub mod llvm;
 pub mod x86;
 
 pub trait CodegenBackend {
-    fn lower(cutac: crate::ir::tac::CUTAC) -> anyhow::Result<String>;
+    fn lower(kirie: crate::ir::kirie::Kirie) -> anyhow::Result<String>;
 }

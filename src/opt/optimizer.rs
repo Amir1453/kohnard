@@ -1,39 +1,24 @@
 use petgraph::visit::Dfs;
 
 use crate::ir::BasicBlocks;
+use crate::ir::Kirie;
 use crate::ir::basic_block::{BlockIdx, BlockTerminator};
-use crate::ir::tac::{CUTAC, InstBlock, TACDeclaration};
+use crate::ir::kirie::DeclKind;
 
 pub struct Optimizer {}
 
 impl Optimizer {
-    pub fn optimize(cutac: CUTAC) -> CUTAC {
-        use TACDeclaration::*;
-        let mut optimized_cutac: CUTAC = CUTAC(Vec::with_capacity(cutac.len()));
-
-        for decl in cutac.0.into_iter() {
-            if let ProcDecl(proc) = decl {
-                let instructions = Self::optimize_instructions(proc.instructions);
-
-                optimized_cutac.push(ProcDecl(crate::ir::tac::ProcDecl {
-                    name: proc.name,
-                    arguments: proc.arguments,
-                    instructions,
-                }));
-            } else {
-                optimized_cutac.push(decl);
+    pub fn optimize(kirie: &mut Kirie) {
+        for decl in kirie.0.iter_mut() {
+            if let DeclKind::Fn(proc) = &mut decl.kind {
+                Self::optimize_bb(&mut proc.instructions);
             }
         }
-        optimized_cutac
     }
 
-    fn optimize_instructions(instructions: InstBlock) -> InstBlock {
-        let mut bb = BasicBlocks::from_instrs(instructions);
-
-        mark_unreachable(&mut bb);
-        coalesce_blocks(&mut bb);
-
-        bb.serialize()
+    fn optimize_bb(bb: &mut BasicBlocks) {
+        mark_unreachable(bb);
+        coalesce_blocks(bb);
     }
 }
 

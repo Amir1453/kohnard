@@ -13,7 +13,6 @@ compact_str = "0.9.0"
 petgraph = "0.8.3"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
-# inkwell = { version = "0.10.0", features = ["llvm22-1"] }
 hashbrown = "0.17.1"
 parking_lot = "0.12.5"
 scoped-tls = "1.0.1"
@@ -23,4 +22,3 @@ smallvec = "1.16.3"
 
 [lints.clippy]
 vec_box = "allow"
-upper_case_acronyms = "allow"

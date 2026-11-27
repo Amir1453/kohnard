@@ -3,6 +3,22 @@ extern def print(n : int);
 def main() {
   var x = 42 : int;
   var r = &mut x: &mut int;
+  {
+    var y = 67 : int;
+    r = &mut y;
+  }
+  var x1 = 42 : int;
+  var x2 = 42 : int;
+  var x3 = 42 : int;
+  var x4 = 42 : int;
+  var x5 = 42 : int;
+  var x6 = 42 : int;
   *r = 43;
-  print(*r);
+  print(x);
+  print(x1);
+  print(x2);
+  print(x3);
+  print(x4);
+  print(x5);
+  print(x6);
 }

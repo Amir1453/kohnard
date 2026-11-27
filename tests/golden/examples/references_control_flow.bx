@@ -1,0 +1,55 @@
+def touch(value: &mut bool) : bool {
+    *value = true;
+    return *value;
+}
+
+def early(flag: bool) : int {
+    var x = 10 : int;
+    if (flag) {
+        var x = x + 1 : int;
+        var r = &x : &int;
+        return *r;
+    } else {
+        var x = 12 : int;
+        return x;
+    }
+}
+
+def loop_return() : int {
+    while (true) {
+        var x = 42 : int;
+        return x;
+    }
+}
+
+def main() {
+    var flag = true : bool;
+    var r = &mut flag : &mut bool;
+    if (*r) { print(1); }
+    *r = false;
+    print(!*r);
+
+    print(*r && touch(r));
+    print(flag);
+    print(true || touch(r));
+    print(flag);
+    print(false || touch(r));
+    print(flag);
+    while (*r) { *r = false; }
+    print(flag);
+
+    var count = 0 : int;
+    while (count < 3) {
+        var current = count : int;
+        count = count + 1;
+        {
+            var alias = &current : &int;
+            if (*alias == 0) { continue; }
+            if (*alias == 1) { break; }
+        }
+    }
+    print(count);
+    print(early(true));
+    print(early(false));
+    print(loop_return());
+}

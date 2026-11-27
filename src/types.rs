@@ -1,14 +1,11 @@
 use std::hash::BuildHasher;
 
-use compact_str::CompactString;
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
 use thin_vec::ThinVec;
 use typed_index_collections::TiVec as IndexVec;
 
 use crate::Symbol;
-
-pub type Name = CompactString;
 
 pub type Promise<T> = Option<T>;
 
@@ -130,6 +127,29 @@ impl Ty {
     #[inline]
     pub fn is_ptr(self) -> bool {
         matches!(self.kind(), TyKind::Ptr(_) | TyKind::MutPtr(_))
+    }
+}
+
+impl std::fmt::Display for Ty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.kind(), f)
+    }
+}
+
+impl std::fmt::Display for TyKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Int => f.write_str("int"),
+            Self::Bool => f.write_str("bool"),
+            Self::Void => f.write_str("void"),
+            Self::Promised => f.write_str("<promised>"),
+            Self::Error => f.write_str("<error>"),
+
+            Self::Ptr(inner) => write!(f, "*{}", inner.kind()),
+            Self::MutPtr(inner) => write!(f, "*mut {}", inner.kind()),
+            Self::Ref(inner) => write!(f, "&{}", inner.kind()),
+            Self::MutRef(inner) => write!(f, "&mut {}", inner.kind()),
+        }
     }
 }
 

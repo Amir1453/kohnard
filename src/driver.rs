@@ -6,7 +6,7 @@ use anyhow::bail;
 use crate::Symbol;
 use crate::backend::CodegenBackend;
 use crate::backend::x86;
-use crate::frontend::ast::{Declaration, Program};
+use crate::frontend::ast::{Declaration, ExpressionKind, Program};
 use crate::frontend::parser::ParseCtxt;
 use crate::frontend::{BXParser, Lexer, RetChecker, SemChecker, TypeChecker};
 use crate::globals;
@@ -64,6 +64,7 @@ impl Driver {
         }
 
         let mut global_decls: HashMap<Symbol, SemanticType> = HashMap::new();
+        let mut constants: HashMap<Symbol, i64> = HashMap::new();
 
         let mut insert_global_decl = |name: Symbol, ty: SemanticType| match global_decls.entry(name)
         {
@@ -82,8 +83,14 @@ impl Driver {
                     Declaration::Variable(variable) => {
                         let var = variable.as_ref();
 
-                        for name in var.names.clone().into_iter() {
-                            insert_global_decl(name, SemanticType::SimpleType(var.ty))?
+                        for (name, value) in var.names.iter().zip(&var.values) {
+                            insert_global_decl(*name, SemanticType::SimpleType(var.ty))?;
+                            let value = match value.kind {
+                                ExpressionKind::Number(value) => value,
+                                ExpressionKind::Bool(value) => value.into(),
+                                _ => continue,
+                            };
+                            constants.insert(*name, value);
                         }
                     }
 
@@ -111,9 +118,11 @@ impl Driver {
             TypeChecker::check(&mut cu_program, global_decls.clone())?;
             RetChecker::check(&cu_program)?;
 
-            let cutac = MM::munch(cu_program);
-            let cutac = Optimizer::optimize(cutac);
-            let asm = x86::Asm::lower(cutac)?;
+            let mut kirie = MM::munch(cu_program, constants.clone());
+
+            Optimizer::optimize(&mut kirie);
+
+            let asm = x86::Asm::lower(kirie)?;
 
             let out_path = options.out_path.clone().unwrap_or_else(|| {
                 let mut path = PathBuf::from(

@@ -1,0 +1,10 @@
+// An unconditional loop that returns on its first iteration is a valid function.
+def get_42() : int {
+    while (true) {
+        return 42;
+    }
+}
+
+def main() {
+    print(get_42());
+}

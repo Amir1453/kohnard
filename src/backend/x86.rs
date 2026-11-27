@@ -3,34 +3,24 @@
 // Should probably intern all the x86 assembly grammar, and just emit the slices
 
 use compact_str::CompactString;
-use std::collections::HashMap;
 
-use crate::ir::tac::*;
-use crate::types::Name;
+use crate::ir::kirie::*;
 
 use super::CodegenBackend;
 
 pub struct Asm {
-    var_asm: Vec<CompactString>,
     asm: Vec<CompactString>,
-    temps: HashMap<u32, usize>,
-    named: HashMap<CompactString, usize>,
-    tparams: HashMap<CompactString, usize>,
-    params: Vec<TACTemp>,
+    params: Vec<LocalId>,
     next_label: u64,
     label_offset: u64,
 }
 
 impl CodegenBackend for Asm {
-    fn lower(cutac: CUTAC) -> anyhow::Result<String> {
+    fn lower(kirie: Kirie) -> anyhow::Result<String> {
         let mut asm = Asm::new();
-        asm.lower_cutac(cutac);
+        asm.lower_kirie(kirie);
 
-        let mut out: Vec<CompactString> = Vec::new();
-        out.extend(asm.var_asm);
-        out.extend(asm.asm);
-
-        let mut asmuk = out.join("\n");
+        let mut asmuk = asm.asm.join("\n");
         asmuk.push('\n');
         Ok(asmuk)
     }
@@ -39,38 +29,24 @@ impl CodegenBackend for Asm {
 impl Asm {
     fn new() -> Self {
         Self {
-            var_asm: Vec::new(),
             asm: Vec::new(),
-            temps: HashMap::new(),
-            named: HashMap::new(),
-            tparams: HashMap::new(),
             params: Vec::new(),
             next_label: 0,
             label_offset: 0,
         }
     }
 
-    fn lower_cutac(&mut self, cutac: CUTAC) {
-        for decl in cutac.0 {
-            match decl {
-                TACDeclaration::GlobalVarDecl(var) => self.lower_global_var_decl(var),
-                TACDeclaration::ProcDecl(proc_decl) => self.lower_proc_decl(proc_decl),
+    fn lower_kirie(&mut self, kirie: Kirie) {
+        for decl in kirie.0 {
+            match decl.kind {
+                DeclKind::Const(_) => {}
+                DeclKind::Fn(fn_decl) => self.lower_fn_decl(fn_decl),
             }
         }
     }
 
-    fn lower_global_var_decl(&mut self, var: GlobalVarDecl) {
-        self.emit_var(".data");
-        self.emit_var(format!(".globl {}", var.name));
-        self.emit_var(format!("{}:", var.name));
-        self.emit_var(format!(".quad {}", var.value));
-    }
-
-    fn lower_proc_decl(&mut self, proc: ProcDecl) {
+    fn lower_fn_decl(&mut self, proc: FnDecl) {
         // reset per-proc state
-        self.temps.clear();
-        self.named.clear();
-        self.tparams.clear();
         self.params.clear();
         self.label_offset = self.next_label;
 
@@ -82,22 +58,21 @@ impl Asm {
             buf.push(CompactString::from(s));
         };
 
-        // Reserve and move first up to 6 args into named temps (if arguments provided)
+        // Copy incoming arguments directly into their local slots.
         let param_regs = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"];
 
-        if let Some(args) = &proc.arguments {
-            for (i, arg) in args.iter().enumerate().take(6) {
-                let arg = CompactString::from(arg.as_str());
-                let slot = self.alloc_named_temp(arg.clone());
-                emit_body(
-                    &format!("\tmovq\t{}, {}", param_regs[i], self.format_temp_slot(slot)),
-                    &mut body_buf,
-                );
-            }
-            for (i, arg) in args.iter().enumerate().skip(6) {
-                let arg = CompactString::from(arg.as_str());
-                self.tparams.insert(arg.clone(), i - 6);
-            }
+        for i in 0..proc.arg_count as usize {
+            let arg = LocalId::new(i as u32 + 1);
+            let source = if let Some(reg) = param_regs.get(i) {
+                reg.to_string()
+            } else {
+                format!("{}(%rbp)", 8 * (i - 6 + 2))
+            };
+            emit_body(&format!("\tmovq\t{}, %r11", source), &mut body_buf);
+            emit_body(
+                &format!("\tmovq\t%r11, {}", self.local_for(arg)),
+                &mut body_buf,
+            );
         }
 
         // Temporarily redirect emits: we need lower_inst to write into body_buf.
@@ -107,7 +82,7 @@ impl Asm {
         let prev_asm = std::mem::take(&mut self.asm);
         self.asm = body_buf;
         // lower body instructions (this will push into self.asm which is the body_buf)
-        for instr in proc.instructions {
+        for instr in proc.instructions.serialize() {
             self.lower_inst(instr);
         }
         // take the produced body
@@ -115,8 +90,8 @@ impl Asm {
         // restore previous asm buffer (append prologue+body to it)
         self.asm = prev_asm;
 
-        // compute stack frame size (number of slots for temps + named)
-        let mut nvars = self.temps.len() + self.named.len();
+        // One fixed stack slot per local declaration.
+        let mut nvars = proc.locals.len();
         if nvars % 2 == 1 {
             nvars += 1;
         }
@@ -134,69 +109,106 @@ impl Asm {
         self.asm.extend(body_buf);
     }
 
-    fn lower_inst(&mut self, instr: TACInst) {
+    fn lower_inst(&mut self, instr: Inst) {
         match instr {
-            TACInst::Const {
+            Inst::Const {
                 destination,
                 constant,
             } => {
-                let dst = self.temp_for(destination);
+                let dst = self.local_for(destination);
                 self.emit(format!("\tmovq\t${}, {}", constant, dst));
             }
 
-            TACInst::Copi {
+            Inst::Copi {
                 destination,
                 source,
             } => {
-                let dst = self.temp_for(destination);
-                let src = self.temp_for(source);
+                let dst = self.local_for(destination);
+                let src = self.local_for(source);
                 self.emit(format!("\tmovq\t{}, %r11", src));
                 self.emit(format!("\tmovq\t%r11, {}", dst));
             }
 
-            TACInst::LabelDecl(lbl) => {
+            Inst::Borrow {
+                destination,
+                source,
+            }
+            | Inst::BorrowMut {
+                destination,
+                source,
+            } => {
+                let dst = self.local_for(destination);
+                let src = self.place_for(source);
+                self.emit(format!("\tleaq\t{}, %r11", src));
+                self.emit(format!("\tmovq\t%r11, {}", dst));
+            }
+
+            Inst::Load {
+                destination,
+                source,
+            } => {
+                let dst = self.local_for(destination);
+                let src = self.place_for(source);
+                self.emit(format!("\tmovq\t{}, %r11", src));
+                self.emit(format!("\tmovq\t%r11, {}", dst));
+            }
+
+            Inst::Store {
+                destination,
+                source,
+            } => {
+                let src = self.local_for(source);
+                let dst = self.place_for(destination);
+                self.emit(format!("\tmovq\t{}, %r11", src));
+                self.emit(format!("\tmovq\t%r11, {}", dst));
+            }
+
+            // All local storage is already reserved in the function's frame.
+            Inst::StorageLive(_) | Inst::StorageDead(_) => {}
+
+            Inst::LabelDecl(lbl) => {
                 let label = self.format_label(&lbl);
                 self.emit(format!("{}:", label));
             }
 
-            TACInst::UnconditionalJump(lbl) => {
+            Inst::UnconditionalJump(lbl) => {
                 let label = self.format_label(&lbl);
                 self.emit(format!("\tjmp\t{}", label));
             }
 
-            TACInst::ConditionalJump {
+            Inst::ConditionalJump {
                 opcode,
                 condition,
                 destination,
             } => {
-                let cond = self.temp_for(condition);
+                let cond = self.local_for(condition);
                 self.emit(format!("\tcmpq\t$0, {}", cond));
                 let j = match opcode {
-                    TACJumpOpcode::JZ => "jz",
-                    TACJumpOpcode::JNZ => "jnz",
-                    TACJumpOpcode::JL => "jl",
-                    TACJumpOpcode::JNL => "jge",
-                    TACJumpOpcode::JLE => "jle",
-                    TACJumpOpcode::JNLE => "jg",
+                    JumpOpcode::JZ => "jz",
+                    JumpOpcode::JNZ => "jnz",
+                    JumpOpcode::JL => "jl",
+                    JumpOpcode::JNL => "jge",
+                    JumpOpcode::JLE => "jle",
+                    JumpOpcode::JNLE => "jg",
                 };
                 let label = self.format_label(&destination);
                 self.emit(format!("\t{}\t{}", j, label));
             }
 
-            TACInst::UnaryOperation {
+            Inst::UnaryOperation {
                 opcode,
                 operand,
                 result,
             } => {
-                let opnd = self.temp_for(operand);
-                let dst = self.temp_for(result);
+                let opnd = self.local_for(operand);
+                let dst = self.local_for(result);
                 match opcode {
-                    TACUnaryOpcode::NEG => {
+                    UnOp::NEG => {
                         self.emit(format!("\tmovq\t{}, %r11", opnd));
                         self.emit("\tnegq\t%r11");
                         self.emit(format!("\tmovq\t%r11, {}", dst));
                     }
-                    TACUnaryOpcode::NOT => {
+                    UnOp::NOT => {
                         self.emit(format!("\tmovq\t{}, %r11", opnd));
                         self.emit("\tnotq\t%r11");
                         self.emit(format!("\tmovq\t%r11, {}", dst));
@@ -204,65 +216,65 @@ impl Asm {
                 }
             }
 
-            TACInst::BinaryOperation {
+            Inst::BinaryOperation {
                 opcode,
                 lhs,
                 rhs,
                 result,
             } => {
-                let l = self.temp_for(lhs);
-                let r = self.temp_for(rhs);
-                let dst = self.temp_for(result);
+                let l = self.local_for(lhs);
+                let r = self.local_for(rhs);
+                let dst = self.local_for(result);
                 match opcode {
-                    TACBinaryOpcode::ADD => {
+                    BinOp::ADD => {
                         self.emit(format!("\tmovq\t{}, %r11", l));
                         self.emit(format!("\taddq\t{}, %r11", r));
                         self.emit(format!("\tmovq\t%r11, {}", dst));
                     }
-                    TACBinaryOpcode::SUB => {
+                    BinOp::SUB => {
                         self.emit(format!("\tmovq\t{}, %r11", l));
                         self.emit(format!("\tsubq\t{}, %r11", r));
                         self.emit(format!("\tmovq\t%r11, {}", dst));
                     }
-                    TACBinaryOpcode::MUL => {
+                    BinOp::MUL => {
                         self.emit(format!("\tmovq\t{}, %rax", l));
                         self.emit(format!("\timulq\t{}", r));
                         self.emit(format!("\tmovq\t%rax, {}", dst));
                     }
-                    TACBinaryOpcode::DIV => {
+                    BinOp::DIV => {
                         self.emit(format!("\tmovq\t{}, %rax", l));
                         self.emit("\tcqto");
                         self.emit(format!("\tidivq\t{}", r));
                         self.emit(format!("\tmovq\t%rax, {}", dst));
                     }
-                    TACBinaryOpcode::MOD => {
+                    BinOp::MOD => {
                         self.emit(format!("\tmovq\t{}, %rax", l));
                         self.emit("\tcqto");
                         self.emit(format!("\tidivq\t{}", r));
                         self.emit(format!("\tmovq\t%rdx, {}", dst));
                     }
-                    TACBinaryOpcode::AND => {
+                    BinOp::AND => {
                         self.emit(format!("\tmovq\t{}, %r11", l));
                         self.emit(format!("\tandq\t{}, %r11", r));
                         self.emit(format!("\tmovq\t%r11, {}", dst));
                     }
-                    TACBinaryOpcode::OR => {
+                    BinOp::OR => {
                         self.emit(format!("\tmovq\t{}, %r11", l));
                         self.emit(format!("\torq\t{}, %r11", r));
                         self.emit(format!("\tmovq\t%r11, {}", dst));
                     }
-                    TACBinaryOpcode::XOR => {
+                    BinOp::XOR => {
                         self.emit(format!("\tmovq\t{}, %r11", l));
                         self.emit(format!("\txorq\t{}, %r11", r));
                         self.emit(format!("\tmovq\t%r11, {}", dst));
                     }
-                    TACBinaryOpcode::SHL => {
+                    BinOp::SHL => {
                         self.emit(format!("\tmovq\t{}, %r11", l));
                         self.emit(format!("\tmovq\t{}, %rcx", r));
                         self.emit("\tsalq\t%cl, %r11");
                         self.emit(format!("\tmovq\t%r11, {}", dst));
                     }
-                    TACBinaryOpcode::SHR => {
+                    BinOp::SHR => {
                         self.emit(format!("\tmovq\t{}, %r11", l));
                         self.emit(format!("\tmovq\t{}, %rcx", r));
                         self.emit("\tsarq\t%cl, %r11");
@@ -271,7 +283,7 @@ impl Asm {
                 }
             }
 
-            TACInst::Parameter {
+            Inst::Parameter {
                 nth_param,
                 source_temp,
             } => {
@@ -279,7 +291,7 @@ impl Asm {
                 self.params.push(source_temp);
             }
 
-            TACInst::ProcCall {
+            Inst::ProcCall {
                 proc_name,
                 arg_count,
                 result,
@@ -290,22 +302,24 @@ impl Asm {
                 // first up to 6 into regs
                 for (i, reg) in param_regs.into_iter().enumerate().take(self.params.len()) {
                     let a = self.params[i];
-                    let src = self.temp_for(a);
+                    let src = self.local_for(a);
                     self.emit(format!("\tmovq\t{}, {}", src, reg));
+                }
+
+                let qarg = arg_count.saturating_sub(6);
+                // Padding belongs before the arguments, so the first stack
+                // argument stays immediately above the return address.
+                if qarg & 0x1 == 1 {
+                    self.emit("\tsubq\t$8, %rsp");
                 }
 
                 // rest pushed (reverse)
                 if self.params.len() > 6 {
                     for idx in (6..self.params.len()).rev() {
                         let a = self.params[idx];
-                        let src = self.temp_for(a);
+                        let src = self.local_for(a);
                         self.emit(format!("\tpushq\t{}", src));
                     }
-                }
-
-                let qarg = arg_count.saturating_sub(6);
-                if qarg & 0x1 == 1 {
-                    self.emit("\tsubq\t$8, %rsp");
                 }
 
                 self.emit(format!("\tcallq\t{}", proc_name));
@@ -315,16 +329,16 @@ impl Asm {
                     self.emit(format!("\taddq\t${}, %rsp", restore * 8));
                 }
 
-                // result is a TACTemp
-                let dst = self.temp_for(result);
+                // Save the result in its local slot.
+                let dst = self.local_for(result);
                 self.emit(format!("\tmovq\t%rax, {}", dst));
 
                 self.params.clear();
             }
 
-            TACInst::Return(opt) => {
+            Inst::Return(opt) => {
                 if let Some(t) = opt {
-                    let src = self.temp_for(t);
+                    let src = self.local_for(t);
                     self.emit(format!("\tmovq\t{}, %rax", src));
                 }
                 // emit an actual return here; TAC's shared epilogue (label + ret) will be emitted where present
@@ -333,47 +347,26 @@ impl Asm {
                 self.emit("\tretq");
             }
 
-            TACInst::Nop => {
+            Inst::Nop => {
                 self.emit("nop");
             }
         }
     }
 
-    fn alloc_named_temp(&mut self, name: Name) -> usize {
-        if let Some(&s) = self.named.get(&name) {
-            s
-        } else {
-            let s = self.temps.len() + self.named.len();
-            self.named.insert(name, s);
-            s
-        }
+    fn local_for(&self, local: LocalId) -> String {
+        self.format_temp_slot(usize::from(local))
     }
 
-    fn temp_for(&mut self, t: TACTemp) -> String {
-        match t {
-            TACTemp::Temp(i) => {
-                if let Some(&slot) = self.temps.get(&i) {
-                    self.format_temp_slot(slot)
-                } else {
-                    let s = self.temps.len() + self.named.len();
-                    self.temps.insert(i, s);
-                    self.format_temp_slot(s)
-                }
+    /// Returns a memory operand. Dereferencing first loads the pointer value
+    /// into a scratch register distinct from the load/store value register.
+    fn place_for(&mut self, place: Place) -> String {
+        match place {
+            Place::Local(local) => self.local_for(local),
+            Place::Deref(pointer) => {
+                let pointer = self.local_for(pointer);
+                self.emit(format!("\tmovq\t{}, %r10", pointer));
+                "(%r10)".into()
             }
-            TACTemp::NamedTemp(name) => {
-                let k = CompactString::from(name.as_str());
-                if let Some(&s) = self.named.get(&k) {
-                    self.format_temp_slot(s)
-                } else if let Some(&sp) = self.tparams.get(&k) {
-                    // spilled parameter at 8*(sp+2)(%rbp) -> represent as immediate stack address string
-                    format!("{}(%rbp)", 8 * (sp + 2))
-                } else {
-                    let s = self.temps.len() + self.named.len();
-                    self.named.insert(k.clone(), s);
-                    self.format_temp_slot(s)
-                }
-            }
-            TACTemp::GlobalVar(name) => format!("{}(%rip)", name),
         }
     }
 
@@ -389,10 +382,6 @@ impl Asm {
 
     fn emit<S: AsRef<str>>(&mut self, a: S) {
         self.asm.push(CompactString::from(a.as_ref()));
-    }
-
-    fn emit_var<S: AsRef<str>>(&mut self, a: S) {
-        self.var_asm.push(CompactString::from(a.as_ref()));
     }
 }
 
@@ -417,7 +406,7 @@ impl Asm {
 //                             constant: 1,
 //                         },
 //                         TACInst::ConditionalJump {
-//                             opcode: TACJumpOpcode::JNZ,
+//                             opcode: JumpOpcode::JNZ,
 //                             condition: TACTemp::Temp(0),
 //                             destination: Label(7),
 //                         },

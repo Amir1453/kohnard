@@ -1,16 +1,16 @@
-#![allow(dead_code)]
-
 use hashbrown::HashMap;
 use petgraph::visit::Bfs;
 use smallvec::SmallVec;
 use typed_index_collections::TiVec as IndexVec;
 
-use crate::ir::tac::{InstBlock, Label, TACInst, TACJumpOpcode, TACTemp};
+use crate::ir::kirie::{Inst, InstBlock, JumpOpcode, Label, LocalId};
 
 /// Represents a collection of BasicBlocks.
+#[derive(Clone)]
 pub struct BasicBlocks {
     /// The collection of basic blocks.
     pub blocks: IndexVec<BlockIdx, BasicBlock>,
+    /// Cached information of the graph.
     pub cache: BlockCache,
 }
 
@@ -36,7 +36,7 @@ impl BasicBlocks {
     /// 3. If there are multiple labels, map them to the same Block.
     /// 4. Push the instructions on the blocks, making sure that no fall-through exists.
     pub fn from_instrs(instructions: InstBlock) -> Self {
-        use TACInst::*;
+        use Inst::*;
 
         // TODO Change usize -> InstrIdx
         let mut basic_blocks: BasicBlocks = BasicBlocks::empty();
@@ -115,9 +115,9 @@ impl BasicBlocks {
                             not_taken: leader_to_block[&end],
                         }),
 
-                        TACInst::Return(tactemp) => bb.set_terminator(Return(tactemp)),
+                        Inst::Return(tactemp) => bb.set_terminator(Return(tactemp)),
 
-                        LabelDecl(_) | TACInst::Nop => continue,
+                        LabelDecl(_) | Inst::Nop => continue,
 
                         _ => bb.push_instruction(inst),
                     }
@@ -154,7 +154,7 @@ impl BasicBlocks {
                 terminator,
             } = std::mem::replace(&mut self.blocks[bidx], BasicBlock::new());
 
-            schedule.push(TACInst::LabelDecl(Label(bidx.into())));
+            schedule.push(Inst::LabelDecl(Label(bidx.into())));
 
             for inst in instructions {
                 schedule.push(inst);
@@ -163,7 +163,7 @@ impl BasicBlocks {
             // The BlockIdx are mapped directly to Label, no shifting or mutation.
             // It is up to the backend to make sure that per function labels are
             // unique in the compilation unit.
-            use TACInst::*;
+            use Inst::*;
             match terminator {
                 BlockTerminator::Return(tactemp) => schedule.push(Return(tactemp)),
 
@@ -267,6 +267,7 @@ impl From<BlockIdx> for Label {
 
 /// Represents a sequence of instructions that start with a label and end with
 /// an unconditional jump or a return.
+#[derive(Clone, Hash, PartialEq)]
 pub struct BasicBlock {
     /// Instructions that are contained in the block.
     pub instructions: InstBlock,
@@ -284,12 +285,12 @@ impl BasicBlock {
     }
 
     /// Pushes an instruction into the block.
-    pub fn push_instruction(&mut self, inst: TACInst) {
+    pub fn push_instruction(&mut self, inst: Inst) {
         self.instructions.push(inst);
     }
 
     /// Pops the last instruction from the block.
-    pub fn pop_instruction(&mut self) -> Option<TACInst> {
+    pub fn pop_instruction(&mut self) -> Option<Inst> {
         self.instructions.pop()
     }
 
@@ -309,19 +310,24 @@ impl BasicBlock {
 /// All Basic Blocks must end in a BlockTerminator.
 #[derive(Copy, Clone, Hash, PartialEq, Default)]
 pub enum BlockTerminator {
-    Return(Option<TACTemp>),
+    /// Return, maybe with something.
+    Return(Option<LocalId>),
 
+    /// Jump to a specified Block.
     Jump(BlockIdx),
 
+    /// A branch, where we go depends on the condition.
     Branch {
-        opcode: TACJumpOpcode,
-        condition: TACTemp,
+        opcode: JumpOpcode,
+        condition: LocalId,
         taken: BlockIdx,
         not_taken: BlockIdx,
     },
 
+    /// Represents unreachable (tombstoned) blocks.
     Nop,
 
+    /// Represents uninitialized blocks.
     #[default]
     Uninit,
 }
@@ -346,6 +352,7 @@ impl BlockTerminator {
 
 type Predecessors = IndexVec<BlockIdx, SmallVec<[BlockIdx; 4]>>;
 
+#[derive(Clone, PartialEq)]
 pub struct BlockCache {
     predecessors: std::cell::OnceCell<Predecessors>,
 }
@@ -416,140 +423,5 @@ impl std::fmt::Display for BlockTerminator {
 
             Uninit => write!(f, ""),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::globals::create_session_globals_then;
-    use crate::ir::basic_block::BasicBlocks;
-    use crate::ir::tac_builder::ProcBuilder;
-
-    fn dump_blocks(name: &str, build: impl FnOnce(&mut ProcBuilder)) {
-        create_session_globals_then(|| {
-            let mut proc = ProcBuilder::new(name);
-            build(&mut proc);
-
-            let blocks = BasicBlocks::from_instrs(proc.build().instructions);
-
-            eprintln!("\n========== {name} ==========");
-            eprintln!("{blocks}");
-        });
-    }
-
-    #[test]
-    fn single_basic_block() {
-        dump_blocks("single_block", |p| {
-            p.constant("a", 10)
-                .constant("b", 20)
-                .add("a", "b", "c")
-                .return_void();
-        });
-    }
-
-    #[test]
-    fn unconditional_forward_jump() {
-        dump_blocks("forward_jump", |p| {
-            p.constant("a", 10)
-                .jump("end")
-                .constant("unreachable", 99)
-                .label_decl("end")
-                .return_void();
-        });
-    }
-
-    #[test]
-    fn conditional_branch() {
-        dump_blocks("conditional_branch", |p| {
-            p.constant("condition", 1)
-                .branch_named(TACJumpOpcode::JNZ, "condition", "then")
-                .constant("x", 10)
-                .jump("end")
-                .label_decl("then")
-                .constant("x", 20)
-                .label_decl("end")
-                .return_void();
-        });
-    }
-
-    #[test]
-    fn consecutive_labels() {
-        dump_blocks("consecutive_labels", |p| {
-            p.jump("second")
-                .label_decl("first")
-                .label_decl("second")
-                .label_decl("third")
-                .constant("x", 42)
-                .return_void();
-        });
-    }
-
-    #[test]
-    fn implicit_fallthrough() {
-        dump_blocks("implicit_fallthrough", |p| {
-            p.constant("a", 10)
-                .label_decl("next")
-                .constant("b", 20)
-                .return_void();
-        });
-    }
-
-    #[test]
-    fn backward_jump_loop() {
-        dump_blocks("backward_jump_loop", |p| {
-            p.constant("counter", 5)
-                .label_decl("loop")
-                .constant("one", 1)
-                .sub("counter", "one", "next")
-                .jump("loop");
-        });
-    }
-
-    #[test]
-    fn conditional_loop() {
-        dump_blocks("conditional_loop", |p| {
-            p.constant("condition", 1)
-                .label_decl("loop")
-                .constant("x", 10)
-                .branch_named(TACJumpOpcode::JNZ, "condition", "loop")
-                .return_void();
-        });
-    }
-
-    #[test]
-    fn multiple_returns() {
-        dump_blocks("multiple_returns", |p| {
-            p.constant("condition", 1)
-                .branch_named(TACJumpOpcode::JNZ, "condition", "early")
-                .constant("x", 10)
-                .return_void()
-                .label_decl("early")
-                .return_void();
-        });
-    }
-
-    #[test]
-    fn empty_procedure() {
-        dump_blocks("empty_procedure", |_p| {});
-    }
-
-    #[test]
-    fn label_at_entry() {
-        dump_blocks("label_at_entry", |p| {
-            p.label_decl("entry").constant("x", 10).return_void();
-        });
-    }
-
-    #[test]
-    fn arithmetic_with_arguments() {
-        dump_blocks("arithmetic_with_arguments", |p| {
-            p.add_argument("x");
-            p.add_argument("y");
-            p.copy("x", "a")
-                .mul("a", "y", "b")
-                .div("b", "y", "c")
-                .return_value(TACTemp::Temp(4));
-        });
     }
 }
