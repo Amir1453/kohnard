@@ -1,4 +1,5 @@
 mod backend;
+mod borrowck;
 mod frontend;
 mod ir;
 mod opt;

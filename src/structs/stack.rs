@@ -4,7 +4,7 @@ pub struct Stack<T> {
 }
 
 impl<T> Stack<T> {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self { stack: Vec::new() }
     }
 

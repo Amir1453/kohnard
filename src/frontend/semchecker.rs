@@ -13,7 +13,7 @@ pub struct SemChecker {
 }
 
 impl SemChecker {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             scopes: Stack::new(),
             errors: ErrorAggregate::new(),

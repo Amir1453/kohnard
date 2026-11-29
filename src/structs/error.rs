@@ -4,7 +4,7 @@ use crate::span::Span;
 pub struct ErrorAggregate<T: std::error::Error>(Vec<ErrorBy<T>>);
 
 impl<T: std::error::Error> ErrorAggregate<T> {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self(Vec::new())
     }
 
@@ -52,7 +52,7 @@ pub struct ErrorBy<T: std::error::Error> {
 }
 
 impl<T: std::error::Error> ErrorBy<T> {
-    pub fn new(error_type: T) -> Self {
+    pub const fn new(error_type: T) -> Self {
         Self {
             error_type,
             span: None,

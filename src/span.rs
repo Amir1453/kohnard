@@ -7,7 +7,7 @@ use typed_index_collections::TiVec as IndexVec;
 /// Span information for the AST.
 /// At compile, every file is stitched together, with each of them having ranges.
 /// The start and end are offset based on the file they came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Span {
     /// The byte offset to start from.
     start: u32,
@@ -21,6 +21,12 @@ impl Span {
     pub const fn new(start: u32, end: u32) -> Self {
         assert!(start <= end, "span start must not exceed its end");
         Self { start, end }
+    }
+
+    #[must_use]
+    #[inline(always)]
+    pub const fn dummy_span() -> Self {
+        Self { start: 0, end: 0 }
     }
 
     #[inline]

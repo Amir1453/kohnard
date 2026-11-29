@@ -119,6 +119,7 @@ impl Driver {
             RetChecker::check(&cu_program)?;
 
             let mut kirie = MM::munch(cu_program, constants.clone());
+            println!("{}", kirie);
 
             Optimizer::optimize(&mut kirie);
 

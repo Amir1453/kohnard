@@ -6,19 +6,14 @@ def main() {
   {
     var y = 67 : int;
     r = &mut y;
+    *r = 419;
+    print(y);
   }
-  var x1 = 42 : int;
-  var x2 = 42 : int;
-  var x3 = 42 : int;
-  var x4 = 42 : int;
-  var x5 = 42 : int;
-  var x6 = 42 : int;
-  *r = 43;
-  print(x);
-  print(x1);
-  print(x2);
-  print(x3);
-  print(x4);
-  print(x5);
-  print(x6);
+  r = &mut x;
+  var r2 = &mut r: &mut &mut int;
+  print(*r);
+  *r = 16;
+  print(*r);
+  **r2 = 15;
+  print(**r2);
 }

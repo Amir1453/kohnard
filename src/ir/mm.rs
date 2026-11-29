@@ -129,11 +129,16 @@ impl MM {
 
             StatementKind::Assignment { target, value } => {
                 let destination = self.munch_place(*target);
-                let source = self.munch_expression(*value);
-                self.emit(Store {
-                    destination,
-                    source,
-                });
+                match destination {
+                    Place::Local(local) => self.munch_expression_into(*value, local),
+                    Place::Deref(_) => {
+                        let source = self.munch_expression(*value);
+                        self.emit(Store {
+                            destination,
+                            source,
+                        });
+                    }
+                }
             }
 
             StatementKind::Block(block) => {
@@ -223,17 +228,11 @@ impl MM {
     }
 
     fn munch_variable(&mut self, var: Variable) {
-        use Inst::Store;
-
         for (name, value_expr) in var.names.into_iter().zip(var.values) {
             let local = self.fresh_local(var.ty, Some(name));
             self.storage_live(local);
             let place = Place::Local(local);
-            let source = self.munch_expression(*value_expr);
-            self.emit(Store {
-                destination: place,
-                source,
-            });
+            self.munch_expression_into(*value_expr, local);
             self.current_vars_insert(name, place);
         }
     }
@@ -253,59 +252,56 @@ impl MM {
             } => Place::Deref(self.munch_expression(*value)),
             kind => {
                 // A borrowed rvalue needs its own addressable storage.
-                let source = self.munch_expression(Expression { kind, ..expr });
                 let local = self.fresh_local(ty, None);
                 self.storage_live(local);
-                let destination = Place::Local(local);
-                self.emit(Inst::Store {
-                    destination,
-                    source,
-                });
-                destination
+                self.munch_expression_into(Expression { kind, ..expr }, local);
+                Place::Local(local)
             }
         }
     }
 
     fn munch_expression(&mut self, expr: Expression) -> LocalId {
+        let destination = self.fresh_local(expr.get_type(), None);
+        self.munch_expression_into(expr, destination);
+        destination
+    }
+
+    fn munch_expression_into(&mut self, expr: Expression, destination: LocalId) {
         use Inst::*;
 
         let ty = expr.get_type();
 
         if ty == Ty::BOOL {
-            let temp = self.fresh_local(ty, None);
             let tlabel = self.fresh_label();
             let flabel = self.fresh_label();
-
-            self.emit(Const {
-                destination: temp,
-                constant: 0,
-            });
+            let olabel = self.fresh_label();
 
             self.munch_boolean_expression(expr, tlabel, flabel);
             self.emit_label(tlabel);
 
             self.emit(Const {
-                destination: temp,
+                destination,
                 constant: 1,
             });
+            self.emit(UnconditionalJump(olabel));
             self.emit_label(flabel);
-
-            temp
+            self.emit(Const {
+                destination,
+                constant: 0,
+            });
+            self.emit_label(olabel);
         } else {
             match expr.kind {
-                ExpressionKind::Variable(name, ..) => self.munch_variable_value(name, ty),
+                ExpressionKind::Variable(name, ..) => self.munch_variable_value(name, destination),
 
                 ExpressionKind::Number(num) => {
-                    let temp = self.fresh_local(ty, None);
                     self.emit(Const {
-                        destination: temp,
+                        destination,
                         constant: num,
                     });
-                    temp
                 }
 
                 ExpressionKind::BinaryOperation { lhs, operator, rhs } => {
-                    let temp = self.fresh_local(ty, None);
                     let ltmp = self.munch_expression(*lhs);
                     let rtmp = self.munch_expression(*rhs);
 
@@ -313,47 +309,41 @@ impl MM {
                         opcode: operator.into(),
                         lhs: ltmp,
                         rhs: rtmp,
-                        result: temp,
+                        result: destination,
                     });
-
-                    temp
                 }
 
-                ExpressionKind::UnaryOperation { operator, value } => {
-                    let temp = self.fresh_local(ty, None);
-                    match operator {
-                        ast::UnOp::Ref | ast::UnOp::MutRef => {
-                            let source = self.munch_place(*value);
-                            self.emit(if operator == ast::UnOp::Ref {
-                                Borrow {
-                                    destination: temp,
-                                    source,
-                                }
-                            } else {
-                                BorrowMut {
-                                    destination: temp,
-                                    source,
-                                }
-                            });
-                        }
-                        ast::UnOp::Deref => {
-                            let pointer = self.munch_expression(*value);
-                            self.emit(Load {
-                                destination: temp,
-                                source: Place::Deref(pointer),
-                            });
-                        }
-                        _ => {
-                            let utmp = self.munch_expression(*value);
-                            self.emit(UnaryOperation {
-                                opcode: operator.into(),
-                                operand: utmp,
-                                result: temp,
-                            });
-                        }
+                ExpressionKind::UnaryOperation { operator, value } => match operator {
+                    ast::UnOp::Ref | ast::UnOp::MutRef => {
+                        let source = self.munch_place(*value);
+                        self.emit(if operator == ast::UnOp::Ref {
+                            Borrow {
+                                destination,
+                                source,
+                            }
+                        } else {
+                            BorrowMut {
+                                destination,
+                                source,
+                            }
+                        });
                     }
-                    temp
-                }
+                    ast::UnOp::Deref => {
+                        let pointer = self.munch_expression(*value);
+                        self.emit(Load {
+                            destination,
+                            source: Place::Deref(pointer),
+                        });
+                    }
+                    _ => {
+                        let utmp = self.munch_expression(*value);
+                        self.emit(UnaryOperation {
+                            opcode: operator.into(),
+                            operand: utmp,
+                            result: destination,
+                        });
+                    }
+                },
 
                 ExpressionKind::ProcCall {
                     proc_name,
@@ -381,21 +371,20 @@ impl MM {
                         });
                     }
 
-                    let result = self.fresh_local(ty, None);
                     if proc_name.as_str() == "print" {
                         match first_exp_type {
                             Ty::INT => {
                                 self.emit(ProcCall {
                                     proc_name: Symbol::intern("__print_int"),
                                     arg_count,
-                                    result,
+                                    result: destination,
                                 });
                             }
                             Ty::BOOL => {
                                 self.emit(ProcCall {
                                     proc_name: Symbol::intern("__print_bool"),
                                     arg_count,
-                                    result,
+                                    result: destination,
                                 });
                             }
                             _ => {}
@@ -404,11 +393,9 @@ impl MM {
                         self.emit(ProcCall {
                             proc_name,
                             arg_count,
-                            result,
+                            result: destination,
                         });
                     }
-
-                    result
                 }
 
                 _ => unreachable!(),
@@ -422,7 +409,8 @@ impl MM {
 
         match expr.kind {
             ExpressionKind::Variable(name, ..) => {
-                let temp = self.munch_variable_value(name, Ty::BOOL);
+                let temp = self.fresh_local(Ty::BOOL, None);
+                self.munch_variable_value(name, temp);
 
                 self.emit(ConditionalJump {
                     opcode: JZ,
@@ -545,9 +533,7 @@ impl MM {
     }
 
     fn fresh_local(&mut self, ty: Ty, name: Option<Symbol>) -> LocalId {
-        let local = LocalId::from(self.locals.len());
-        self.locals.push(LocalDecl { ty, name });
-        local
+        self.locals.push_and_get_key(LocalDecl { ty, name })
     }
 
     fn storage_live(&mut self, local: LocalId) {
@@ -590,8 +576,7 @@ impl MM {
         }
     }
 
-    fn munch_variable_value(&mut self, name: Symbol, ty: Ty) -> LocalId {
-        let destination = self.fresh_local(ty, None);
+    fn munch_variable_value(&mut self, name: Symbol, destination: LocalId) {
         let inst = match self.current_var_get(&name) {
             Some(source) => Inst::Load {
                 destination,
@@ -603,7 +588,6 @@ impl MM {
             },
         };
         self.emit(inst);
-        destination
     }
 
     pub fn current_var_get(&self, name: &Symbol) -> Option<Place> {

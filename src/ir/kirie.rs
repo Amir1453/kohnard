@@ -12,137 +12,217 @@ use crate::ir::BasicBlocks;
 use crate::span::Span;
 use crate::types::Ty;
 
-#[derive(Clone)]
 /// Kohnard Intermediate Representation Interim Edition
-/// Represents an entire compilation unit
+/// Represents an entire compilation unit.
+#[derive(Clone)]
 pub struct Kirie(pub Vec<Declaration>);
 
+/// Represents top level declarations in a compilation unit.
 #[derive(Clone)]
 pub struct Declaration {
+    /// The declaration kind.
     pub kind: DeclKind,
+    /// Span of the whole declaration.
     pub span: Span,
 }
 
+/// Represents the possible declarations.
 #[derive(Clone)]
 pub enum DeclKind {
+    /// A const variable declaration.
     Const(ConstDecl),
+
+    /// A function declaration.
     Fn(FnDecl),
 }
 
+/// Const variables have no memory, and are instead inlined at each access.
 #[derive(Clone, Hash, PartialEq)]
 pub struct ConstDecl {
+    /// Name of the const variable.
     pub name: Symbol,
+    /// The constant value, for now only i64.
     pub value: i64,
 }
 
+/// Represents function declarations.
 #[derive(Clone)]
 pub struct FnDecl {
+    /// Name of the function.
     pub name: Symbol,
+    /// Number of arguments the function has.
     pub arg_count: u32,
+    /// The locals used in the function body.
     pub locals: IndexVec<LocalId, LocalDecl>,
+    /// CFG of the instructions.
     pub instructions: BasicBlocks,
-}
-
-pub type InstBlock = ThinVec<Inst>;
-
-#[derive(Copy, Clone, Hash, PartialEq, Default)]
-pub enum Inst {
-    Const {
-        destination: LocalId,
-        constant: i64,
-    },
-
-    Copi {
-        destination: LocalId,
-        source: LocalId,
-    },
-
-    Borrow {
-        destination: LocalId,
-        source: Place,
-    },
-
-    BorrowMut {
-        destination: LocalId,
-        source: Place,
-    },
-
-    Load {
-        destination: LocalId,
-        source: Place,
-    },
-
-    Store {
-        destination: Place,
-        source: LocalId,
-    },
-
-    StorageLive(LocalId),
-
-    StorageDead(LocalId),
-
-    LabelDecl(Label),
-
-    UnconditionalJump(Label),
-
-    ConditionalJump {
-        opcode: JumpOpcode,
-        condition: LocalId,
-        destination: Label,
-    },
-
-    UnaryOperation {
-        opcode: UnOp,
-        operand: LocalId,
-        result: LocalId,
-    },
-
-    BinaryOperation {
-        opcode: BinOp,
-        lhs: LocalId,
-        rhs: LocalId,
-        result: LocalId,
-    },
-
-    Parameter {
-        nth_param: usize,
-        source_temp: LocalId,
-    },
-
-    ProcCall {
-        proc_name: Symbol,
-        arg_count: usize,
-        result: LocalId,
-    },
-
-    Return(Option<LocalId>),
-
-    #[default]
-    Nop,
 }
 
 crate::index::index_type!(LocalId);
 
 impl LocalId {
+    /// Local ID for the return value.
     pub const RET: Self = Self::new(0);
-    pub const L1: Self = Self::new(1);
-    pub const L2: Self = Self::new(2);
-    pub const L3: Self = Self::new(3);
-    pub const L4: Self = Self::new(4);
-    pub const L5: Self = Self::new(5);
-    pub const L6: Self = Self::new(6);
+    /// Local ID for first argument.
+    pub const ARG_1: Self = Self::new(1);
+    /// Local ID for second argument.
+    pub const ARG_2: Self = Self::new(2);
+    /// Local ID for third argument.
+    pub const ARG_3: Self = Self::new(3);
+    /// Local ID for fourth argument.
+    pub const ARG_4: Self = Self::new(4);
+    /// Local ID for fifth argument.
+    pub const ARG_5: Self = Self::new(5);
+    /// Local ID for sixth argument.
+    pub const ARG_6: Self = Self::new(6);
 }
 
+/// Represents local declarations.
+/// 0 => Function return value
+/// 1..arg_count => Function arguments
+/// The rest are either user variables or temporaries.
 #[derive(Clone, Hash, PartialEq)]
 pub struct LocalDecl {
+    /// Temporaries are nameless.
     pub name: Option<Symbol>,
+    /// Type of the declaration.
     pub ty: Ty,
 }
 
+/// Represents a "place" in memory.
+/// In our case, it would be the stack.
 #[derive(Copy, Clone, Hash, PartialEq)]
 pub enum Place {
-    Local(LocalId), // storage belonging to a local variable
-    Deref(LocalId), // storage reached through a pointer value
+    /// Storage of a local varible.
+    Local(LocalId),
+    /// Storage reached via a pointer.
+    Deref(LocalId),
+}
+
+/// Represents a sequence of instructions.
+pub type InstBlock = ThinVec<Inst>;
+
+// #[derive(Copy, Clone, Hash, PartialEq, Default)]
+// pub struct Inst {
+//     pub kind: InstKind,
+//     pub span: Span,
+// }
+
+/// Represents instruction kinds in kirie.
+#[derive(Copy, Clone, Hash, PartialEq, Default)]
+pub enum Inst {
+    /// Represents initializing a local with a constant.
+    Const {
+        /// Local to initialize.
+        destination: LocalId,
+        /// The constant.
+        constant: i64,
+    },
+
+    /// Copies from one local to another.
+    /// TODO: Should be deprecated in favor of Store.
+    Copi {
+        /// Local that gets copied to.
+        destination: LocalId,
+        /// Local that gets copied from.
+        source: LocalId,
+    },
+
+    /// Represents a shared borrow.
+    /// var r = &x : &int;
+    Borrow {
+        /// Local that stores the borrow.
+        destination: LocalId,
+        /// The place to borrow from.
+        source: Place,
+    },
+
+    /// Represents a mutable borrow.
+    /// var r = &mut x : &mut int;
+    BorrowMut {
+        /// Local that stores the borrow.
+        destination: LocalId,
+        /// The place to borrow from.
+        source: Place,
+    },
+
+    /// Loads from a place in memory to a local.
+    Load { destination: LocalId, source: Place },
+
+    /// Stores from a local to a place in memory.
+    Store { destination: Place, source: LocalId },
+
+    /// Denotes that the local's storage is live.
+    /// It does not mean however that it is initialized.
+    StorageLive(LocalId),
+
+    /// Denotes that the local's store is dead.
+    StorageDead(LocalId),
+
+    /// Represents a label declaration.
+    LabelDecl(Label),
+
+    /// Represents a direct jump, i.e. goto.
+    UnconditionalJump(Label),
+
+    /// Represents a jump that is conditioned.
+    ConditionalJump {
+        /// Represents the jump kind.
+        opcode: JumpOpcode,
+        /// The local that stores the condition.
+        condition: LocalId,
+        /// The label we are going to jump to.
+        destination: Label,
+    },
+
+    /// A unary operation on a single local.
+    UnaryOperation {
+        /// The operation opcode.
+        opcode: UnOp,
+        /// What the operation operates on.
+        operand: LocalId,
+        /// Local to store the result in.
+        result: LocalId,
+    },
+
+    /// A binary operation on two locals.
+    BinaryOperation {
+        /// The operation opcode.
+        opcode: BinOp,
+        /// Left hand side local.
+        lhs: LocalId,
+        /// Right hand side local.
+        rhs: LocalId,
+        /// Local to store the result in.
+        result: LocalId,
+    },
+
+    /// Represents pinning a local to a function parameter.
+    Parameter {
+        /// Which parameter to pass the local to.
+        nth_param: usize,
+        /// Which local is being passed.
+        source_temp: LocalId,
+    },
+
+    /// Represents a call to a function.
+    ProcCall {
+        /// Name of the function that is being called.
+        proc_name: Symbol,
+        /// Number of arguments that the function is taking.
+        arg_count: usize,
+        /// The local that stores the return value of the function.
+        result: LocalId,
+    },
+
+    /// Represents a return from a function.
+    /// Could return a local variable.
+    Return(Option<LocalId>),
+
+    /// Represents a no op instruction.
+    /// Should have no effect on anything.
+    #[default]
+    Nop,
 }
 
 #[derive(Copy, Clone, PartialEq, Hash, Eq)]
@@ -345,11 +425,11 @@ impl fmt::Display for Inst {
             Inst::Store {
                 destination,
                 source,
-            } => write!(f, "store {}, {}", destination, source),
+            } => write!(f, "store {} <- {}", destination, source),
 
-            Inst::StorageLive(local) => write!(f, "StorageLive(_{})", u32::from(*local)),
+            Inst::StorageLive(local) => write!(f, "StorageLive({})", local),
 
-            Inst::StorageDead(local) => write!(f, "StorageDead(_{})", u32::from(*local)),
+            Inst::StorageDead(local) => write!(f, "StorageDead({})", local),
 
             Inst::LabelDecl(label) => write!(f, "{}:", label),
 
